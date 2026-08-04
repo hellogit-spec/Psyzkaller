@@ -25,7 +25,7 @@ import (
 
 const mockConstructorParamTypeNamePrefix = "mockConstructorTestingT"
 
-var invalidIdentifierChar = regexp.MustCompile("[^[:digit:][:alpha:]_]")
+var invalidIdentifierChar = regexp.MustCompile("^[[:digit:]]|[^[:digit:][:alpha:]_]")
 
 func DetermineOutputPackageName(
 	interfaceFileName string,
@@ -55,15 +55,17 @@ type GeneratorConfig struct {
 	DisableVersionString bool
 	Exported             bool
 	InPackage            bool
+	Issue845Fix          bool
 	KeepTree             bool
 	Note                 string
 	MockBuildTags        string
-	PackageName          string
+	Outpkg               string
 	PackageNamePrefix    string
 	StructName           string
 	UnrollVariadic       bool
 	WithExpecter         bool
 	ReplaceType          []string
+	ResolveTypeAlias     bool
 }
 
 // Generator is responsible for generating the string containing
@@ -84,12 +86,14 @@ type Generator struct {
 
 // NewGenerator builds a Generator.
 func NewGenerator(ctx context.Context, c GeneratorConfig, iface *Interface, pkg string) *Generator {
-	if pkg == "" {
+	if c.Issue845Fix {
+		pkg = c.Outpkg
+	} else if pkg == "" {
 		pkg = DetermineOutputPackageName(
 			iface.FileName,
 			iface.Pkg.Name(),
 			c.PackageNamePrefix,
-			c.PackageName,
+			c.Outpkg,
 			c.KeepTree,
 			c.InPackage,
 		)
@@ -196,7 +200,7 @@ func (g *Generator) addPackageImportWithName(ctx context.Context, path, name str
 	log := zerolog.Ctx(ctx)
 	replaced := false
 	g.checkReplaceType(ctx, func(from *replaceType, to *replaceType) bool {
-		if o != nil && path == from.pkg && (from.typ == "" || o.Name() == from.typ) {
+		if o != nil && path == from.pkg && (from.typ == "" || o.Name() == from.typ || o.Name() == from.param) {
 			log.Debug().Str("from", path).Str("to", to.pkg).Msg("changing package path")
 			replaced = true
 			path = to.pkg
@@ -326,10 +330,32 @@ func (g *Generator) getTypeConstraintString(ctx context.Context) string {
 		return ""
 	}
 	qualifiedParams := make([]string, 0, tp.Len())
+param:
 	for i := 0; i < tp.Len(); i++ {
 		param := tp.At(i)
-		qualifiedParams = append(qualifiedParams, fmt.Sprintf("%s %s", param.String(), g.renderType(ctx, param.Constraint())))
+		str := param.String()
+		typ := g.renderType(ctx, param.Constraint())
+
+		for _, t := range g.replaceTypeCache {
+			if str == t.from.param {
+				// Skip removed generic constraints
+				if t.from.rmvParam {
+					continue param
+				}
+
+				// Import replaced generic constraints
+				pkg := g.addPackageImportWithName(ctx, t.to.pkg, t.to.alias, param.Obj())
+				typ = pkg + "." + t.to.typ
+			}
+		}
+
+		qualifiedParams = append(qualifiedParams, fmt.Sprintf("%s %s", str, typ))
 	}
+
+	if len(qualifiedParams) == 0 {
+		return ""
+	}
+
 	return fmt.Sprintf("[%s]", strings.Join(qualifiedParams, ", "))
 }
 
@@ -342,8 +368,21 @@ func (g *Generator) getInstantiatedTypeString() string {
 		return ""
 	}
 	params := make([]string, 0, tp.Len())
+param:
 	for i := 0; i < tp.Len(); i++ {
-		params = append(params, tp.At(i).String())
+		str := tp.At(i).String()
+
+		// Skip replaced generic types
+		for _, t := range g.replaceTypeCache {
+			if str == t.from.param && t.from.rmvParam {
+				continue param
+			}
+		}
+
+		params = append(params, str)
+	}
+	if len(params) == 0 {
+		return ""
 	}
 	return fmt.Sprintf("[%s]", strings.Join(params, ", "))
 }
@@ -383,8 +422,20 @@ func (g *Generator) generateImports(ctx context.Context) {
 // GeneratePrologue generates the prologue of the mock.
 func (g *Generator) GeneratePrologue(ctx context.Context, pkg string) {
 	g.populateImports(ctx)
-	if g.config.InPackage {
-		g.printf("package %s\n\n", g.iface.Pkg.Name())
+
+	if !g.config.Issue845Fix {
+		logging.WarnDeprecated(
+			"issue-845-fix",
+			"issue-845-fix must be set to True to remove this warning. Visit the link for more details.",
+			map[string]any{
+				"url": logging.DocsURL("/deprecations/#issue-845-fix"),
+			},
+		)
+		if g.config.InPackage {
+			g.printf("package %s\n\n", g.iface.Pkg.Name())
+		} else {
+			g.printf("package %v\n\n", pkg)
+		}
 	} else {
 		g.printf("package %v\n\n", pkg)
 	}
@@ -402,7 +453,7 @@ func (g *Generator) GeneratePrologueNote(note string) {
 	}
 	prologue += ". DO NOT EDIT.\n"
 
-	g.printf(prologue)
+	g.print(prologue)
 	if note != "" {
 		g.printf("\n")
 		for _, n := range strings.Split(note, "\\n") {
@@ -429,6 +480,10 @@ func (g *Generator) GenerateBuildTags(buildTags string) {
 // ErrNotInterface is returned when the given type is not an interface
 // type.
 var ErrNotInterface = errors.New("expression not an interface")
+
+func (g *Generator) print(s string) {
+	fmt.Fprint(&g.buf, s)
+}
 
 func (g *Generator) printf(s string, vals ...interface{}) {
 	fmt.Fprintf(&g.buf, s, vals...)
@@ -460,22 +515,56 @@ type namer interface {
 	Name() string
 }
 
+func (g *Generator) renderNamedType(ctx context.Context, t interface {
+	Obj() *types.TypeName
+	TypeArgs() *types.TypeList
+},
+) string {
+	name := g.getPackageScopedType(ctx, t.Obj())
+	if t.TypeArgs() == nil || t.TypeArgs().Len() == 0 {
+		return name
+	}
+	args := make([]string, 0, t.TypeArgs().Len())
+	for i := 0; i < t.TypeArgs().Len(); i++ {
+		arg := t.TypeArgs().At(i)
+		args = append(args, g.renderType(ctx, arg))
+	}
+	return fmt.Sprintf("%s[%s]", name, strings.Join(args, ","))
+}
+
 func (g *Generator) renderType(ctx context.Context, typ types.Type) string {
+	log := zerolog.Ctx(ctx)
 	switch t := typ.(type) {
 	case *types.Named:
-		name := g.getPackageScopedType(ctx, t.Obj())
-		if t.TypeArgs() == nil || t.TypeArgs().Len() == 0 {
-			return name
+		return g.renderNamedType(ctx, t)
+	case *types.Alias:
+		log.Debug().Msg("found type alias")
+		if g.config.ResolveTypeAlias {
+			return g.renderType(ctx, t.Rhs())
 		}
-		args := make([]string, 0, t.TypeArgs().Len())
-		for i := 0; i < t.TypeArgs().Len(); i++ {
-			arg := t.TypeArgs().At(i)
-			args = append(args, g.renderType(ctx, arg))
-		}
-		return fmt.Sprintf("%s[%s]", name, strings.Join(args, ","))
+		log.Debug().Msg("not resolving type alias to underlying type")
+		return g.renderNamedType(ctx, t)
 	case *types.TypeParam:
 		if t.Constraint() != nil {
-			return t.Obj().Name()
+			name := t.Obj().Name()
+			pkg := ""
+
+			g.checkReplaceType(ctx, func(from *replaceType, to *replaceType) bool {
+				// Replace with the new type if it is being removed as a constraint
+				if t.Obj().Pkg().Path() == from.pkg && name == from.param && from.rmvParam {
+					name = to.typ
+					if to.pkg != from.pkg {
+						pkg = g.addPackageImport(ctx, t.Obj().Pkg(), t.Obj())
+					}
+					return false
+				}
+				return true
+			})
+
+			if pkg != "" {
+				return pkg + "." + name
+			}
+			return name
 		}
 		return g.getPackageScopedType(ctx, t.Obj())
 	case *types.Basic:
@@ -506,7 +595,7 @@ func (g *Generator) renderType(ctx context.Context, typ types.Type) string {
 			return fmt.Sprintf(
 				"func(%s)(%s)",
 				g.renderTypeTuple(ctx, t.Params(), t.Variadic()),
-				g.renderTypeTuple(ctx, t.Results(), t.Variadic()),
+				g.renderTypeTuple(ctx, t.Results(), false),
 			)
 		}
 	case *types.Map:
@@ -598,7 +687,7 @@ func isNillable(typ types.Type) bool {
 	switch t := typ.(type) {
 	case *types.Pointer, *types.Array, *types.Map, *types.Interface, *types.Signature, *types.Chan, *types.Slice:
 		return true
-	case *types.Named:
+	case *types.Named, *types.Alias, *types.TypeParam:
 		return isNillable(t.Underlying())
 	}
 	return false
@@ -677,7 +766,7 @@ func (g *Generator) genList(ctx context.Context, list *types.Tuple, variadic boo
 		params.Params = append(params.Params, fmt.Sprintf("%s %s", pname, ts))
 		params.Nilable = append(params.Nilable, isNillable(v.Type()))
 
-		if strings.Contains(ts, "...") {
+		if variadic && i == list.Len()-1 {
 			params.ParamsIntf = append(params.ParamsIntf, fmt.Sprintf("%s ...interface{}", pname))
 		} else {
 			params.ParamsIntf = append(params.ParamsIntf, fmt.Sprintf("%s interface{}", pname))
@@ -759,7 +848,11 @@ func (g *Generator) generateMethod(ctx context.Context, method *Method) {
 	}
 
 	g.printTemplate(data, `
+{{- if gt (len .Params.Names) 0}}
 // {{.FunctionName}} provides a mock function with given fields: {{join .Params.Names ", "}}
+{{- else}}
+// {{.FunctionName}} provides a mock function with no fields
+{{- end}}
 func (_m *{{.MockName}}{{.InstantiatedTypeString}}) {{.FunctionName}}({{join .Params.Params ", "}}) {{if (gt (len .Returns.Types) 1)}}({{end}}{{join .Returns.Types ", "}}{{if (gt (len .Returns.Types) 1)}}){{end}} {
 {{- .Preamble -}}
 {{- if not .Returns.Types}}
@@ -913,7 +1006,11 @@ func (_c *{{.CallStruct}}{{ .InstantiatedTypeString }}) Return({{range .Returns.
 }
 
 func (_c *{{.CallStruct}}{{ .InstantiatedTypeString }}) RunAndReturn(run func({{range .Params.Types}}{{.}},{{end}})({{range .Returns.Types}}{{.}},{{end}})) *{{.CallStruct}}{{ .InstantiatedTypeString }} {
+{{- if not .Returns.Types}}
+	_c.Run(run)
+{{- else}}
 	_c.Call.Return(run)
+{{- end}}
 	return _c
 }
 `)
@@ -1088,9 +1185,11 @@ func resolveCollision(names []string, variable string) string {
 }
 
 type replaceType struct {
-	alias string
-	pkg   string
-	typ   string
+	alias    string
+	pkg      string
+	typ      string
+	param    string
+	rmvParam bool
 }
 
 type replaceTypeItem struct {
@@ -1105,6 +1204,14 @@ func parseReplaceType(t string) *replaceType {
 		ret.alias = r[0]
 		t = r[1]
 	}
+
+	// Match type parameter substitution
+	match := regexp.MustCompile(`\[(.*?)\]$`).FindStringSubmatch(t)
+	if len(match) >= 2 {
+		ret.param, ret.rmvParam = strings.CutPrefix(match[1], "-")
+		t = strings.ReplaceAll(t, match[0], "")
+	}
+
 	lastDot := strings.LastIndex(t, ".")
 	lastSlash := strings.LastIndex(t, "/")
 	if lastDot == -1 || (lastSlash > -1 && lastDot < lastSlash) {
